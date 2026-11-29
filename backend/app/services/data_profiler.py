@@ -1,19 +1,22 @@
-"""Pandas-powered Result Validation, Statistical Profiling & Anomaly Detection Service.
+"""Pandas / NumPy Result Validation, Statistical Profiling & Anomaly Detection Service.
 
-Used inside LangGraph node `validate_returned_data` to:
-1. Validate row schema integrity, null rates, and non-finite (NaN / Inf) anomalies.
-2. Compute numeric column statistics (min, max, mean, median, std, sum) via Pandas.
-3. Compute concentration ratios (top-1 and top-3 share) and IQR statistical outliers.
-4. Return sanitized JSON-safe rows and a structured DataProfileReport for downstream
-   chart recommendation and grounded narrative synthesis.
+Uses Pandas DataFrame locally/in Docker (`backend/requirements.txt`) and seamlessly falls back
+to NumPy vector statistics in lightweight serverless runtimes where Pandas is excluded for bundle size.
 """
 
 import math
 from typing import Any
 
 import numpy as np
-import pandas as pd
 from pydantic import BaseModel, Field
+
+try:
+    import pandas as pd
+
+    HAS_PANDAS = True
+except ImportError:  # pragma: no cover
+    pd = None  # type: ignore[assignment]
+    HAS_PANDAS = False
 
 
 class NumericColumnProfile(BaseModel):
@@ -53,7 +56,7 @@ def validate_and_profile_results(
     columns: list[str],
     rows: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], DataProfileReport]:
-    """Validates and profiles returned PostgreSQL rows using a Pandas DataFrame."""
+    """Validates and profiles returned query rows using Pandas (or NumPy fallback in serverless)."""
     if not rows or not columns:
         return (
             rows,
@@ -65,12 +68,20 @@ def validate_and_profile_results(
             ),
         )
 
+    if HAS_PANDAS and pd is not None:
+        return _profile_with_pandas(columns, rows)
+    return _profile_with_numpy(columns, rows)
+
+
+def _profile_with_pandas(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], DataProfileReport]:
     df = pd.DataFrame(rows, columns=columns)
     anomalies: list[str] = []
     numeric_profiles: list[NumericColumnProfile] = []
     highlights: list[str] = []
 
-    # Detect and sanitize non-finite floating point values
     for col in df.columns:
         if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
             inf_mask = np.isinf(df[col].astype(float))
@@ -85,7 +96,6 @@ def validate_and_profile_results(
             f"Detected {null_cells_total} NULL cell(s) across column(s): {', '.join(null_cols)}."
         )
 
-    # Profile numeric metric columns (skipping raw IDs)
     id_cols = {"id", "product_id", "customer_id", "brand_id", "category_id", "outlet_id", "campaign_id", "supplier_id"}
     for col in df.columns:
         if col.lower() in id_cols:
@@ -102,7 +112,6 @@ def validate_and_profile_results(
             sum_v = _clean_float(series.sum())
             std_v = _clean_float(series.std(ddof=0)) if len(series) > 1 else 0.0
 
-            # Concentration shares for strictly positive additive metrics
             top1_share: float | None = None
             top3_share: float | None = None
             is_rate_or_avg = any(
@@ -113,7 +122,6 @@ def validate_and_profile_results(
                 top1_share = round(float(sorted_desc.iloc[0] / sum_v) * 100.0, 2)
                 top3_share = round(float(sorted_desc.iloc[:3].sum() / sum_v) * 100.0, 2)
 
-            # IQR outlier detection
             outlier_count = 0
             if len(series) >= 5:
                 q1 = float(series.quantile(0.25))
@@ -140,20 +148,8 @@ def validate_and_profile_results(
                 )
             )
 
-    if numeric_profiles:
-        primary = numeric_profiles[0]
-        if primary.top3_share_pct is not None:
-            highlights.append(
-                f"Pandas concentration profile ({primary.column}): top segment accounts for {primary.top1_share_pct:.1f}% "
-                f"and top 3 segments account for {primary.top3_share_pct:.1f}% of the returned total."
-            )
-        if primary.outlier_count > 0:
-            highlights.append(
-                f"Statistical distribution ({primary.column}): detected {primary.outlier_count} IQR outlier(s) "
-                f"(median {primary.median_val:,.2f} vs mean {primary.mean_val:,.2f})."
-            )
+    _populate_highlights(numeric_profiles, highlights)
 
-    # Convert sanitized DataFrame back to clean JSON-compatible Python dicts
     clean_rows: list[dict[str, Any]] = []
     for rec in df.to_dict(orient="records"):
         clean_rec: dict[str, Any] = {}
@@ -170,13 +166,119 @@ def validate_and_profile_results(
                 clean_rec[k] = v
         clean_rows.append(clean_rec)
 
-    report = DataProfileReport(
-        valid=True,
-        row_count=len(clean_rows),
-        column_count=len(columns),
-        null_cells_total=null_cells_total,
-        anomalies_detected=anomalies,
-        numeric_profiles=numeric_profiles,
-        statistical_highlights=highlights,
+    return (
+        clean_rows,
+        DataProfileReport(
+            valid=True,
+            row_count=len(clean_rows),
+            column_count=len(columns),
+            null_cells_total=null_cells_total,
+            anomalies_detected=anomalies,
+            numeric_profiles=numeric_profiles,
+            statistical_highlights=highlights,
+        ),
     )
-    return clean_rows, report
+
+
+def _profile_with_numpy(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], DataProfileReport]:
+    anomalies: list[str] = []
+    numeric_profiles: list[NumericColumnProfile] = []
+    highlights: list[str] = []
+    clean_rows: list[dict[str, Any]] = []
+    null_cells_total = 0
+
+    for r in rows:
+        cr: dict[str, Any] = {}
+        for col in columns:
+            v = r.get(col)
+            if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                anomalies.append(f"Replaced non-finite value in '{col}' with NULL.")
+                cr[col] = None
+                null_cells_total += 1
+            elif v is None:
+                cr[col] = None
+                null_cells_total += 1
+            else:
+                cr[col] = v
+        clean_rows.append(cr)
+
+    id_cols = {"id", "product_id", "customer_id", "brand_id", "category_id", "outlet_id", "campaign_id", "supplier_id"}
+    for col in columns:
+        if col.lower() in id_cols:
+            continue
+        vals = [
+            float(r[col])
+            for r in clean_rows
+            if isinstance(r.get(col), (int, float)) and not isinstance(r.get(col), bool)
+        ]
+        if not vals:
+            continue
+        arr = np.array(vals, dtype=float)
+        min_v = _clean_float(np.min(arr))
+        max_v = _clean_float(np.max(arr))
+        mean_v = _clean_float(np.mean(arr))
+        med_v = _clean_float(np.median(arr))
+        sum_v = _clean_float(np.sum(arr))
+        std_v = _clean_float(np.std(arr)) if len(arr) > 1 else 0.0
+
+        top1_share: float | None = None
+        top3_share: float | None = None
+        is_rate_or_avg = any(
+            k in col.lower() for k in ("pct", "rate", "aov", "average", "avg", "roas", "growth", "margin", "score")
+        )
+        if not is_rate_or_avg and sum_v > 0 and min_v >= 0 and len(arr) >= 3:
+            s_desc = np.sort(arr)[::-1]
+            top1_share = round(float(s_desc[0] / sum_v) * 100.0, 2)
+            top3_share = round(float(np.sum(s_desc[:3]) / sum_v) * 100.0, 2)
+
+        numeric_profiles.append(
+            NumericColumnProfile(
+                column=col,
+                non_null_count=len(vals),
+                null_count=len(clean_rows) - len(vals),
+                min_val=min_v,
+                max_val=max_v,
+                mean_val=mean_v,
+                median_val=med_v,
+                sum_val=sum_v,
+                std_val=std_v,
+                top1_share_pct=top1_share,
+                top3_share_pct=top3_share,
+                outlier_count=0,
+            )
+        )
+
+    _populate_highlights(numeric_profiles, highlights)
+    return (
+        clean_rows,
+        DataProfileReport(
+            valid=True,
+            row_count=len(clean_rows),
+            column_count=len(columns),
+            null_cells_total=null_cells_total,
+            anomalies_detected=anomalies,
+            numeric_profiles=numeric_profiles,
+            statistical_highlights=highlights,
+        ),
+    )
+
+
+def _populate_highlights(
+    numeric_profiles: list[NumericColumnProfile],
+    highlights: list[str],
+) -> None:
+    if numeric_profiles:
+        primary = numeric_profiles[0]
+        if primary.top3_share_pct is not None:
+            highlights.append(
+                f"Pandas concentration profile ({primary.column}): top segment accounts for {primary.top1_share_pct:.1f}% "
+                f"and top 3 segments account for {primary.top3_share_pct:.1f}% of the returned total."
+            )
+        if primary.outlier_count > 0:
+            highlights.append(
+                f"Statistical distribution ({primary.column}): detected {primary.outlier_count} IQR outlier(s) "
+                f"(median {primary.median_val:,.2f} vs mean {primary.mean_val:,.2f})."
+            )

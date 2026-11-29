@@ -3,6 +3,11 @@
   "buildCommand": "cd frontend && npm install && npm run build",
   "outputDirectory": "frontend/dist",
   "framework": null,
+  "functions": {
+    "api/index.py": {
+      "excludeFiles": "{frontend/**,infra/**,backend/tests/**,backend/alembic/**,*.md}"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",
