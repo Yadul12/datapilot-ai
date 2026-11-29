@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: datapilot-postgres
+    environment:
+      POSTGRES_USER: datapilot_admin
+      POSTGRES_PASSWORD: datapilot_admin_pass
+      POSTGRES_DB: datapilot_dw
+    ports:
+      - "5455:5432"
+    volumes:
+      - datapilot_pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init-readonly.sql:/docker-entrypoint-initdb.d/01-init-readonly.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U datapilot_admin -d datapilot_dw"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: datapilot-backend
+    environment:
+      APP_NAME: "DataPilot AI"
+      APP_ENV: "production"
+      DEMO_MODE: "true"
+      DATABASE_ADMIN_URL: "postgresql+psycopg://datapilot_admin:datapilot_admin_pass@postgres:5432/datapilot_dw"
+      DATABASE_READONLY_URL: "postgresql+psycopg://datapilot_readonly:datapilot_readonly_pass@postgres:5432/datapilot_dw"
+      LLM_PROVIDER: "${LLM_PROVIDER:-deterministic_demo}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    ports:
+      - "8055:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: datapilot-frontend
+    ports:
+      - "3055:80"
+    depends_on:
+      - backend
+
+volumes:
+  datapilot_pgdata:
